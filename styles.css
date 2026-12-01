@@ -440,6 +440,8 @@ input[type=text]:focus { outline: none; border-color: var(--accent); }
 .lobby-intro { color: var(--ink-dim); text-align: center; margin: 4px 0; }
 .lobby-pick { display: flex; flex-direction: column; gap: 12px; }
 .lobby-label { font-weight: 600; text-align: center; }
+.mix-chips, .count-chips { justify-content: center; margin-bottom: 4px; }
+.mix-note { text-align: center; margin: 0 0 10px; }
 .lobby-status { text-align: center; color: var(--ink-dim); font-weight: 600; }
 .guest-wait { font-size: 1.1rem; color: var(--accent2); }
 

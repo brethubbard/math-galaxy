@@ -1331,6 +1331,8 @@ const mp = {
   mode: null,       // 'host' | 'guest'
   op: 'mul',        // host's chosen operation
   numbers: new Set(),// host's chosen numbers (multiplicands / addends / subtrahends)
+  grid: true,       // only facts where BOTH numbers are picked (the "hard ones" sub-grid)
+  qCount: 10,       // questions per round
   phase: 'lobby',
   qIndex: -1,
   tShown: 0,        // performance.now() when the current question painted (fairness clock)
@@ -1404,6 +1406,8 @@ async function hostCreate() {
     mp.op = 'mul';
     buildOpChips();
     buildNumberChips(mp.op);
+    buildMixChips();
+    buildCountChips();
     showLobbyView('room');
   } catch (e) {
     alert(connectErr(e));
@@ -1480,6 +1484,7 @@ function buildOpChips() {
       mp.op = g.op;
       buildOpChips();
       buildNumberChips(mp.op);
+      buildMixChips();
       renderRoster(mp.session ? mp.session.players() : []);
     });
     wrap.appendChild(b);
@@ -1502,6 +1507,7 @@ function buildNumberChips(op) {
     b.addEventListener('click', () => {
       if (mp.numbers.has(n)) mp.numbers.delete(n); else mp.numbers.add(n);
       b.classList.toggle('on');
+      renderMixNote();
       // re-evaluate the start button
       renderRoster(mp.session ? mp.session.players() : []);
     });
@@ -1509,9 +1515,65 @@ function buildNumberChips(op) {
   }
 }
 
+// "Which facts?" toggle: the whole table for each picked number, or only the
+// sub-grid where both numbers are picked (e.g. 6, 7, 8 → 6×7, 8×8, 7×6 …).
+function buildMixChips() {
+  const wrap = $('#mix-chips');
+  if (!wrap) return;
+  const noun = mp.op === 'mul' ? 'tables' : 'facts';
+  const opts = [
+    { grid: false, label: `🌍 Whole ${noun}` },
+    { grid: true, label: '🎯 Only picked numbers' },
+  ];
+  wrap.innerHTML = '';
+  for (const o of opts) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'op-chip' + (o.grid === mp.grid ? ' on' : '');
+    b.textContent = o.label;
+    b.addEventListener('click', () => { mp.grid = o.grid; buildMixChips(); });
+    wrap.appendChild(b);
+  }
+  renderMixNote();
+}
+
+function renderMixNote() {
+  const note = $('#mix-note');
+  if (!note) return;
+  const nums = [...mp.numbers].sort((a, b) => a - b);
+  const sym = OPERATIONS[mp.op].symbol;
+  if (!nums.length) { note.textContent = ''; return; }
+  if (!mp.grid) {
+    const [lo, hi] = mp.op === 'mul' ? [0, 12] : [0, 10];
+    note.textContent = mp.op === 'sub'
+      ? `e.g. ${nums[0] + 3} − ${nums[0]}: any answer 0–10`
+      : `e.g. ${nums[0]} ${sym} ${lo}…${hi}`;
+    return;
+  }
+  const a = nums[nums.length - 1];
+  const b = nums.length > 1 ? nums[nums.length - 2] : a;
+  note.textContent = mp.op === 'sub'
+    ? `e.g. ${a + b} − ${a}: answers are only your picked numbers`
+    : `e.g. ${b} ${sym} ${a}: both numbers from your picks`;
+}
+
+function buildCountChips() {
+  const wrap = $('#count-chips');
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  for (const n of mp.mod.COUNT_OPTIONS) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'op-chip' + (n === mp.qCount ? ' on' : '');
+    b.textContent = String(n);
+    b.addEventListener('click', () => { mp.qCount = n; buildCountChips(); });
+    wrap.appendChild(b);
+  }
+}
+
 function startMatch() {
   if (!mp.session || mp.mode !== 'host' || !mp.numbers.size) return;
-  mp.session.start([...mp.numbers].sort((a, b) => a - b), undefined, mp.op);
+  mp.session.start([...mp.numbers].sort((a, b) => a - b), mp.qCount, mp.op, mp.grid);
 }
 
 // ---- render host-authoritative match snapshots ----

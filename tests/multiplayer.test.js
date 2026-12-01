@@ -81,3 +81,39 @@ describe('multiplayer host match loop', () => {
     expect(total).toBe(1);
   });
 });
+
+describe('buildQuestions grid mode', () => {
+  it('draws BOTH factors from the selection in grid mode (the "hard ones" sub-grid)', async () => {
+    const { buildQuestions } = await import('../js/multiplayer.js');
+    const sel = [6, 7, 8];
+    for (const op of ['mul', 'add', 'sub']) {
+      const qs = buildQuestions(sel, 200, 42, op, { grid: true });
+      expect(qs).toHaveLength(200);
+      for (const q of qs) {
+        if (op === 'sub') {
+          expect(sel).toContain(q.b);
+          expect(sel).toContain(q.answer); // the difference
+        } else {
+          expect(sel).toContain(q.a);
+          expect(sel).toContain(q.b);
+        }
+      }
+    }
+  });
+
+  it('keeps whole-table behaviour by default (other factor spans 0..12)', async () => {
+    const { buildQuestions } = await import('../js/multiplayer.js');
+    const qs = buildQuestions([7], 300, 7, 'mul');
+    const others = new Set(qs.map((q) => (q.a === 7 ? q.b : q.a)));
+    expect(others.size).toBeGreaterThan(3);
+    expect([...others].some((n) => n < 6)).toBe(true);
+  });
+
+  it('honours the requested question count and is deterministic per seed', async () => {
+    const { buildQuestions } = await import('../js/multiplayer.js');
+    const a = buildQuestions([3, 9], 20, 99, 'mul', { grid: true });
+    const b = buildQuestions([3, 9], 20, 99, 'mul', { grid: true });
+    expect(a).toHaveLength(20);
+    expect(a).toEqual(b);
+  });
+});

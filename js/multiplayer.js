@@ -55,10 +55,18 @@ function mulberry32(a) {
 // Friendly default number selection per operation when the host picks none.
 const DEFAULT_SELECTION = { mul: [2, 3, 4, 5], add: [2, 3, 4, 5], sub: [2, 3, 4, 5] };
 
-// Build the shared question list from {selection, count, seed, op}. Runs
+// Questions-per-round choices offered in the lobby.
+export const COUNT_OPTIONS = [5, 10, 15, 20, 30];
+
+// Build the shared question list from {selection, count, seed, op, grid}. Runs
 // identically on every device (same seed → same questions), so we ship only the
 // seed, not a list. `op` is last with a default so older 3-arg callers still work.
-export function buildQuestions(selection, count, seed, op = 'mul') {
+//
+// `grid`: when true, BOTH numbers come from the selection — picking 6, 7, 8 for
+// multiplication yields only 6×6 … 8×8 (the selected sub-grid of the table), so a
+// kid can drill just the "hard" facts. When false, the selected number is paired
+// with anything in the full range (7 → 7×0 … 7×12).
+export function buildQuestions(selection, count, seed, op = 'mul', { grid = false } = {}) {
   const O = OPERATIONS[op] || OPERATIONS.mul;
   const sel = (selection && selection.length) ? selection : DEFAULT_SELECTION[op];
   const rng = mulberry32(seed >>> 0);
@@ -66,7 +74,7 @@ export function buildQuestions(selection, count, seed, op = 'mul') {
   let lastKey = '';
   let guard = 0;
   while (qs.length < count) {
-    const { a, b } = pickPair(op, sel, rng);
+    const { a, b } = pickPair(op, sel, rng, grid);
     const key = factKey(op, a, b);
     if (key === lastKey && guard < 20) { guard++; continue; } // avoid back-to-back repeats
     guard = 0; lastKey = key;
@@ -77,18 +85,19 @@ export function buildQuestions(selection, count, seed, op = 'mul') {
 
 // Pick one (a, b) pair for the operation. Commutative ops randomize orientation;
 // subtraction picks a subtrahend from the selection and a valid minuend so the
-// difference is always 0..10 (never negative).
-function pickPair(op, sel, rng) {
+// difference is always 0..10 (never negative). In grid mode the "other" number
+// (multiplier / addend / difference) is also drawn from the selection.
+function pickPair(op, sel, rng, grid = false) {
   const pickFrom = (arr) => arr[Math.floor(rng() * arr.length)];
   if (op === 'sub') {
     const s = pickFrom(sel);
     const dMax = Math.min(10, 20 - s);
-    const d = Math.floor(rng() * (dMax + 1));
+    const d = grid ? pickFrom(sel) : Math.floor(rng() * (dMax + 1));
     return { a: s + d, b: s };
   }
   const hi = op === 'add' ? 10 : 12;
   const t = pickFrom(sel);
-  const o = Math.floor(rng() * (hi + 1));
+  const o = grid ? pickFrom(sel) : Math.floor(rng() * (hi + 1));
   const flip = rng() < 0.5;
   return { a: flip ? o : t, b: flip ? t : o };
 }
@@ -203,12 +212,12 @@ export class Session {
   }
 
   // --- host: start / rematch ---
-  start(selection, count = DEFAULT_COUNT, op = 'mul') {
+  start(selection, count = DEFAULT_COUNT, op = 'mul', grid = false) {
     if (!this.isHost) return;
     const others = [...this.roster.keys()].filter((id) => id !== this.selfId);
     if (!others.length) { this._fail('Need at least one more player to start.'); return; }
     const seed = (Math.floor(Math.random() * 0xffffffff)) >>> 0;
-    this._beginMatch(selection, count, seed, op);
+    this._beginMatch(selection, count, seed, op, grid);
   }
 
   // Any player can ask for a rematch; only the host actually restarts.
@@ -222,24 +231,24 @@ export class Session {
     if (this._rematchLock) return;            // debounce duplicate requests from N guests
     this._rematchLock = true;
     setTimeout(() => { this._rematchLock = false; }, 1500);
-    const { selection, count, op } = this._match;
+    const { selection, count, op, grid } = this._match;
     const seed = (Math.floor(Math.random() * 0xffffffff)) >>> 0;
-    this._beginMatch(selection, count, seed, op);
+    this._beginMatch(selection, count, seed, op, grid);
   }
 
-  _beginMatch(selection, count, seed, op = 'mul') {
+  _beginMatch(selection, count, seed, op = 'mul', grid = false) {
     this._clearTimers();
-    this.questions = buildQuestions(selection, count, seed, op);
+    this.questions = buildQuestions(selection, count, seed, op, { grid });
     // Lock the roster for this match: everyone currently present is a player.
     const scores = new Map();
     for (const id of this.roster.keys()) scores.set(id, 0);
     this._match = {
-      selection, count, seed, op, qIndex: -1, scores,
+      selection, count, seed, op, grid, qIndex: -1, scores,
       answered: new Set(), correct: [], locked: new Set(),
       graceTimer: null, qTimer: null, lastResult: null,
     };
     // Tell guests to generate the same questions and run the countdown.
-    this._sendGo({ selection, count, seed, op, host: this.selfId });
+    this._sendGo({ selection, count, seed, op, grid, host: this.selfId });
     this._emit({ phase: 'countdown', qIndex: -1, count });
     this._timers.push(setTimeout(() => this._startQuestion(0), COUNTDOWN_MS));
   }
@@ -351,7 +360,7 @@ export class Session {
   _recvGo(data, peer) {
     if (this.isHost) return;
     this.hostId = (data && data.host) || peer;
-    this.questions = buildQuestions(data.selection, data.count, data.seed, data.op || 'mul');
+    this.questions = buildQuestions(data.selection, data.count, data.seed, data.op || 'mul', { grid: !!data.grid });
     this.cb.onState && this.cb.onState({ phase: 'countdown', qIndex: -1, count: data.count, players: [], answered: [], locked: [], lastResult: null });
   }
 
