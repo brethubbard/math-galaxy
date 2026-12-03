@@ -1390,7 +1390,10 @@ const challengeCallbacks = () => ({
   onRoster: renderRoster,
   onState: onVersusState,
   onError: (msg) => { alert(msg); leaveChallenge(); },
-  onConnected: () => { $('#lobby-status').textContent = 'Connected! Share your code.'; },
+  onConnected: () => {
+    $('#lobby-status').textContent = mp.mode === 'host' ? 'Connected! Share your code.' : 'Looking for the host…';
+  },
+  onHostFound: () => { $('#lobby-status').textContent = 'Connected to the host!'; },
 });
 
 async function hostCreate() {

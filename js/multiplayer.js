@@ -30,6 +30,9 @@ export const GRACE_MS = 350;      // window to catch a near-simultaneous correct
 export const REVEAL_MS = 1600;    // how long the answer is shown before advancing
 export const QUESTION_MS = 15000; // per-question time limit (also drives the countdown bar)
 export const COUNTDOWN_MS = 3200; // 3·2·1 before the first question
+// A joining guest must link to the host within this long or the join fails loudly.
+// Generous: signaling rides public Nostr relays and ICE can take several seconds.
+export const HOST_WAIT_MS = 20000;
 
 // Room codes kids can read aloud: 4 unambiguous uppercase letters (no I/O/0/1).
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -117,10 +120,13 @@ export class Session {
     this.room = null;
     this.questions = [];            // shared, seed-derived
     this.lastSnapshot = null;       // most recent state (for currentQuestion etc.)
-    this.roster = new Map();        // peerId -> { name, isHost }
+    this.roster = new Map();        // peerId -> { name, isHost } — peers WE are directly linked to
+    this.hostRoster = null;         // guest-only: the host's roster, the one the match uses
     this._timers = [];
     this._match = null;             // host-only authoritative state
     this._left = false;
+    this._hostFound = isHost;       // guest: true once we have a direct link to the host
+    this._hostTimer = null;
   }
 
   // --- lifecycle ---
@@ -144,18 +150,26 @@ export class Session {
     [this._sendSt, this._onSt] = this.room.makeAction('st');
     [this._sendGo, this._onGo] = this.room.makeAction('go');
     [this._sendRm, this._onRm] = this.room.makeAction('rm');
+    [this._sendRo, this._onRo] = this.room.makeAction('ro');
 
     this._onHi((data, peer) => this._recvHi(data, peer));
     this._onGo((data, peer) => this._recvGo(data, peer));
     this._onSt((data, peer) => this._recvSt(data, peer));
     this._onIn((data, peer) => { if (this.isHost) this._handleInput(peer, data); });
     this._onRm(() => { if (this.isHost) this.rematch(); }); // any player can ask for a rematch
+    this._onRo((data, peer) => this._recvRo(data, peer));
 
     this.room.onPeerJoin((peer) => this._peerJoined(peer));
     this.room.onPeerLeave((peer) => this._peerLeft(peer));
 
     this._emitRoster();
     if (this.cb.onConnected) this.cb.onConnected();
+    if (!this.isHost) {
+      this._hostTimer = setTimeout(() => {
+        if (this._hostFound || this._left) return;
+        this._fail(`Couldn’t reach the host of room ${this.code}. Check the code — or the host’s device may be blocked from yours on this network. Ask the host to make a new room and try again.`);
+      }, HOST_WAIT_MS);
+    }
     return this;
   }
 
@@ -181,24 +195,49 @@ export class Session {
   _recvHi(data, peer) {
     const wasNew = !this.roster.has(peer) || this.roster.get(peer).name === '…';
     this.roster.set(peer, { name: (data && data.name) || 'Player', isHost: !!(data && data.host) });
-    if (data && data.host) this.hostId = peer;
+    if (data && data.host && !this.isHost) this._hostReached(peer);
     // Make sure a brand-new peer also learns about us.
     if (wasNew) this._sendHi({ name: this.name, host: this.isHost }, peer);
     this._emitRoster();
   }
 
+  // The lobby shows the HOST's roster on every device. The mesh links every pair,
+  // but only host<->guest links matter (the host referees and a match includes
+  // exactly the host's roster), so a failed guest<->guest link must not make
+  // players "invisible" to each other. The host broadcasts its roster on every
+  // change; guests render that instead of their own direct links.
   _emitRoster() {
-    if (!this.cb.onRoster) return;
-    const list = [...this.roster.entries()].map(([id, v]) => ({
-      id, name: v.name, isHost: v.isHost, isSelf: id === this.selfId,
-    }));
-    this.cb.onRoster(list);
+    if (this.isHost && this._sendRo) {
+      this._sendRo([...this.roster.entries()].map(([id, v]) => ({ id, name: v.name, isHost: v.isHost })));
+    }
+    if (this.cb.onRoster) this.cb.onRoster(this.players());
+  }
+
+  _recvRo(data, peer) {
+    if (this.isHost || !Array.isArray(data)) return;
+    // Only the host's roster counts: it must come from the peer it names as host.
+    if (!data.some((p) => p && p.id === peer && p.isHost)) return;
+    if (this.hostId && peer !== this.hostId) return;
+    this._hostReached(peer);
+    this.hostRoster = data.map((p) => ({ id: String(p.id), name: String(p.name || 'Player'), isHost: !!p.isHost }));
+    if (this.cb.onRoster) this.cb.onRoster(this.players());
+  }
+
+  // Guest: a direct link to the host is up (its 'hi' or roster arrived).
+  _hostReached(peer) {
+    this.hostId = peer;
+    if (this._hostFound) return;
+    this._hostFound = true;
+    clearTimeout(this._hostTimer);
+    if (this.cb.onHostFound) this.cb.onHostFound();
   }
 
   players() {
-    return [...this.roster.entries()].map(([id, v]) => ({
-      id, name: v.name, isHost: v.isHost, isSelf: id === this.selfId,
-    }));
+    // Guest before the host's roster arrives (not linked to the host yet): just us.
+    const src = this.isHost
+      ? [...this.roster.entries()].map(([id, v]) => ({ id, ...v }))
+      : (this.hostRoster || [{ id: this.selfId, ...this.roster.get(this.selfId) }]);
+    return src.map((p) => ({ id: p.id, name: p.name, isHost: p.isHost, isSelf: p.id === this.selfId }));
   }
 
   nameOf(id) {
@@ -359,7 +398,7 @@ export class Session {
   // --- guest: receive host messages ---
   _recvGo(data, peer) {
     if (this.isHost) return;
-    this.hostId = (data && data.host) || peer;
+    this._hostReached((data && data.host) || peer); // any host message proves the link
     this.questions = buildQuestions(data.selection, data.count, data.seed, data.op || 'mul', { grid: !!data.grid });
     this.cb.onState && this.cb.onState({ phase: 'countdown', qIndex: -1, count: data.count, players: [], answered: [], locked: [], lastResult: null });
   }
@@ -367,6 +406,7 @@ export class Session {
   _recvSt(data, peer) {
     if (this.isHost) return;
     if (this.hostId && peer !== this.hostId) return; // ignore non-host snapshots
+    if (data && data.host === peer) this._hostReached(peer); // any host message proves the link
     this._applySnapshot(data);
   }
 
@@ -389,6 +429,7 @@ export class Session {
   _clearTimers() {
     for (const t of this._timers) clearTimeout(t);
     this._timers = [];
+    clearTimeout(this._hostTimer);
     if (this._match) {
       if (this._match.qTimer) clearTimeout(this._match.qTimer);
       if (this._match.graceTimer) clearTimeout(this._match.graceTimer);

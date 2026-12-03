@@ -11,6 +11,7 @@ import {
   QUESTION_MS,
   GRACE_MS,
   REVEAL_MS,
+  HOST_WAIT_MS,
 } from '../js/multiplayer.js';
 
 // Build a host Session wired up enough to run the match loop offline.
@@ -115,5 +116,136 @@ describe('buildQuestions grid mode', () => {
     const b = buildQuestions([3, 9], 20, 99, 'mul', { grid: true });
     expect(a).toHaveLength(20);
     expect(a).toEqual(b);
+  });
+});
+
+// The lobby is host-as-hub: guests render the host's roster, not their own
+// direct mesh links, so a failed guest<->guest WebRTC link can't hide a player.
+describe('multiplayer lobby roster (host as hub)', () => {
+  it('host broadcasts its roster whenever it changes', () => {
+    const sent = [];
+    const host = new Session('TEST', true, { name: 'Host' });
+    host.selfId = 'host';
+    host.roster.set('host', { name: 'Host', isHost: true });
+    host._sendHi = () => {};
+    host._sendRo = (data) => sent.push(data);
+
+    host._peerJoined('g1');
+    host._recvHi({ name: 'Ann', host: false }, 'g1');
+
+    expect(sent.at(-1)).toEqual([
+      { id: 'host', name: 'Host', isHost: true },
+      { id: 'g1', name: 'Ann', isHost: false },
+    ]);
+  });
+
+  function makeGuest() {
+    const rosters = [];
+    const guest = new Session('TEST', false, { name: 'Ann', callbacks: { onRoster: (l) => rosters.push(l) } });
+    guest.selfId = 'g1';
+    guest.roster.set('g1', { name: 'Ann', isHost: false });
+    return { guest, rosters };
+  }
+  const HOST_ROSTER = [
+    { id: 'host', name: 'Host', isHost: true },
+    { id: 'g1', name: 'Ann', isHost: false },
+    { id: 'g2', name: 'Bo', isHost: false }, // a guest Ann has NO direct link to
+  ];
+
+  it('guest shows the host roster, including guests it has no direct link to', () => {
+    const { guest, rosters } = makeGuest();
+    guest._recvRo(HOST_ROSTER, 'host');
+
+    expect(guest.hostId).toBe('host');
+    expect(rosters.at(-1).map((p) => p.name)).toEqual(['Host', 'Ann', 'Bo']);
+    expect(rosters.at(-1).find((p) => p.id === 'g1').isSelf).toBe(true);
+    expect(guest.players()).toEqual(rosters.at(-1));
+  });
+
+  it('guest ignores a roster from a peer that is not the host', () => {
+    const { guest, rosters } = makeGuest();
+    guest._recvRo(HOST_ROSTER, 'g2');                 // g2 is not marked host in it
+    expect(rosters).toHaveLength(0);
+    guest.hostId = 'host';
+    guest._recvRo([{ id: 'g2', name: 'Bo', isHost: true }], 'g2'); // impostor host
+    expect(rosters).toHaveLength(0);
+  });
+
+  it('guest not yet linked to the host lists only itself', () => {
+    const { guest } = makeGuest();
+    guest.roster.set('g2', { name: 'Bo', isHost: false }); // direct guest link only
+    expect(guest.players()).toEqual([{ id: 'g1', name: 'Ann', isHost: false, isSelf: true }]);
+  });
+});
+
+// A guest that never links to the host must fail loudly instead of sitting in an
+// empty lobby. Drives _connect() against a stubbed Trystero room.
+describe('multiplayer guest join: host unreachable', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => { vi.useRealTimers(); vi.doUnmock('https://esm.sh/trystero@0.21.4/nostr'); });
+
+  async function joinAsGuest() {
+    const handlers = {};
+    vi.doMock('https://esm.sh/trystero@0.21.4/nostr', () => ({
+      selfId: 'g1',
+      joinRoom: () => ({
+        makeAction: (name) => [() => {}, (fn) => { handlers[name] = fn; }],
+        onPeerJoin: () => {}, onPeerLeave: () => {}, leave: () => {},
+      }),
+    }));
+    const errors = [];
+    const found = [];
+    const session = new Session('ABCD', false, {
+      name: 'Ann',
+      callbacks: { onError: (m) => errors.push(m), onHostFound: () => found.push(true) },
+    });
+    await session._connect();
+    return { session, handlers, errors, found };
+  }
+
+  it('fails with an error naming the room when the host never connects', async () => {
+    const { errors } = await joinAsGuest();
+    vi.advanceTimersByTime(HOST_WAIT_MS - 1);
+    expect(errors).toHaveLength(0);
+    vi.advanceTimersByTime(1);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatch(/host of room ABCD/);
+  });
+
+  it('does not fail once the host says hi', async () => {
+    const { handlers, errors, found } = await joinAsGuest();
+    handlers.hi({ name: 'Host', host: true }, 'host');
+    vi.advanceTimersByTime(HOST_WAIT_MS * 2);
+    expect(errors).toHaveLength(0);
+    expect(found).toHaveLength(1);
+  });
+
+  it('does not fail mid-match if a host start/snapshot arrives before its hi', async () => {
+    const { handlers, errors, found } = await joinAsGuest();
+    handlers.go({ selection: [2], count: 3, seed: 1, op: 'mul', grid: false, host: 'host' }, 'host');
+    vi.advanceTimersByTime(HOST_WAIT_MS * 2);
+    expect(errors).toHaveLength(0);
+    expect(found).toHaveLength(1);
+  });
+
+  it('a snapshot from a non-host peer does not count as reaching the host', async () => {
+    const { handlers, errors } = await joinAsGuest();
+    handlers.st({ phase: 'countdown', qIndex: -1, players: [], host: 'host' }, 'g2');
+    vi.advanceTimersByTime(HOST_WAIT_MS);
+    expect(errors).toHaveLength(1);
+  });
+
+  it('a link to another guest alone does not count as reaching the host', async () => {
+    const { handlers, errors } = await joinAsGuest();
+    handlers.hi({ name: 'Bo', host: false }, 'g2');
+    vi.advanceTimersByTime(HOST_WAIT_MS);
+    expect(errors).toHaveLength(1);
+  });
+
+  it('does not fail after the guest leaves', async () => {
+    const { session, errors } = await joinAsGuest();
+    session.leave();
+    vi.advanceTimersByTime(HOST_WAIT_MS);
+    expect(errors).toHaveLength(0);
   });
 });
